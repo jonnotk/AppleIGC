@@ -1,7 +1,12 @@
 #ifndef __APPLE_IGC_H__
 #define __APPLE_IGC_H__
 
-#define MBit 1000000
+#define MBit 1000000U
+
+/* KDP debugger mbuf pool depth. IntelMausi used kNumTxDesc (1024); AppleIGC's TX
+ * ring is only IGC_DEFAULT_TXD (256). KDP traffic is tiny, so a small fixed pool
+ * is plenty and keeps the array off the TX-ring-size macro. */
+#define kNumKdpDesc   32
 
 enum {
     eePowerStateOff = 0,
@@ -78,7 +83,14 @@ public:
     
     virtual IOReturn enable(IONetworkInterface * netif) override;
     virtual IOReturn disable(IONetworkInterface * netif) override;
-    
+
+    // KDP (kernel debugger) interface
+    virtual IOReturn enable(IOKernelDebugger *debugger) override;
+    virtual IOReturn disable(IOKernelDebugger *debugger) override;
+    virtual void receivePacket(void *pkt, UInt32 *pktSizeOut, UInt32 timeout) override;
+    virtual void sendPacket(void *pkt, UInt32 pktSize) override;
+
+
     virtual UInt32 outputPacket(mbuf_t m, void * param) override;
     
     virtual void getPacketBufferConstraints(IOPacketBufferConstraints * constraints) const override;
@@ -165,6 +177,11 @@ private:
     UInt32 chip_idx;
 
     struct igc_adapter priv_adapter;
+
+    /* KDP debugger array pool */
+    mbuf_t kdpBufArray[kNumKdpDesc];
+    IOKernelDebugger *debugger;
+    bool hasDebugger;
 public:
 #ifndef __PRIVATE_SPI__
     bool Stalled() const { return stalled; }
@@ -216,6 +233,14 @@ private:
 
     bool igc_probe();
     void igc_remove();
+
+    // KDP helpers
+    void kdpStartup();
+    bool isKdpPacket(UInt8 *data, UInt32 len);
+public:
+    // public so the file-scope static TX-free helpers can recycle KDP mbufs
+    void freePacketEx(mbuf_t pkt, IOOptionBits options = 0);
+private:
 
     bool getBoolOption(const char *name, bool defVal);
     int getIntOption(const char *name, int defVal, int maxVal, int minVal );

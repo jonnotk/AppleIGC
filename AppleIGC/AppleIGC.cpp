@@ -12,10 +12,17 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/network/IOKernelDebugger.h>
 
 extern "C" {
 #include <sys/kpi_mbuf.h>
 #include <net/ethernet.h>
+#include <netinet/in.h>
+#include <pexpert/pexpert.h>
+/* KDP constants — defined locally instead of including <kdp/kdp_support.h>, whose
+ * ip_v/ip_hl/ip_tos/ip_len macros would corrupt struct ip used by AppleIGC's own code. */
+#define KDP_REMOTE_PORT  41139
+#define KDP_MAXPACKET    1518   /* ETHERMTU(1500) + ETHERHDRSIZE(14) + ETHERCRC(4) */
 }
 
 extern "C" {
@@ -441,7 +448,7 @@ void igc_unmap_and_free_tx_resource(struct igc_ring *ring,
 {
     if (tx_buffer->skb) {
 #ifdef __APPLE__
-        ring->netdev->freePacket(tx_buffer->skb);
+        ring->netdev->freePacketEx(tx_buffer->skb);   /* recycles KDP mbufs */
 #else
         dev_kfree_skb_any(tx_buffer->skb);
         if (dma_unmap_len(tx_buffer, len))
@@ -2628,7 +2635,9 @@ static bool igc_clean_tx_irq(struct igc_q_vector *q_vector, int napi_budget)
         
         /* free the skb */
         if (tx_buffer->skb) {
-            adapter->netdev->freePacket(tx_buffer->skb);
+            /* freePacketEx recycles KDP mbufs back into kdpBufArray; for normal
+             * mbufs it falls through to freePacket. */
+            adapter->netdev->freePacketEx(tx_buffer->skb);
         }
         tx_buffer->skb = NULL;
         
@@ -6541,6 +6550,10 @@ void AppleIGC::setLinkUp() {
     pr_debug("[LU]: Link Up on en%u (%s), %s, %s, %s%s (igc driver ver %08x)\n",
              netif->getUnitNumber(), deviceModelNames[chip_idx].name,
              speedName, duplexName, flowName, eeeName, 0);
+
+    /* Attach the kernel debugger now that the link is up and rings are live. */
+    kdpStartup();
+
     pr_debug("setLinkUp() <===\n");
 }
 
@@ -7702,6 +7715,254 @@ bool AppleIGC::configureInterface(IONetworkInterface *interface) {
     this->setProperty("IOModel", modelName);
 
     return true;
+}
+
+/* =====================================================================
+ * KDP (Kernel Debugging Protocol) support — see AppleIGC-KDP-patch/.
+ * Adapted from IntelMausiEthernet.cpp. Debugger-context methods
+ * (receivePacket/sendPacket) MUST NOT allocate, lock, or sleep.
+ * ===================================================================== */
+
+IOReturn AppleIGC::enable(IOKernelDebugger *debugger)
+{
+    pr_debug("AppleIGC::enable(IOKernelDebugger*) <===\n");
+    return enabledForNetif ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+IOReturn AppleIGC::disable(IOKernelDebugger *debugger)
+{
+    pr_debug("AppleIGC::disable(IOKernelDebugger*) <===\n");
+    return kIOReturnSuccess;
+}
+
+void AppleIGC::freePacketEx(mbuf_t pkt, IOOptionBits options)
+{
+    UInt16 i;
+
+    if (!hasDebugger || mbuf_maxlen(pkt) < KDP_MAXPACKET) {
+        freePacket(pkt, options);
+        return;
+    }
+
+    for (i = 0; i < kNumKdpDesc; i++) {
+        if (!kdpBufArray[i] && OSCompareAndSwapPtr(NULL, pkt, &kdpBufArray[i]))
+            return;
+    }
+
+    freePacket(pkt, options);
+}
+
+void AppleIGC::kdpStartup()
+{
+    UInt16 i;
+    UInt32 debugArg;
+
+    if (hasDebugger || !PE_parse_boot_argn("debug", &debugArg, sizeof(debugArg)) || debugArg == 0) {
+        return;
+    }
+
+    for (i = 0; i < kNumKdpDesc; i++) {
+        kdpBufArray[i] = allocatePacket(KDP_MAXPACKET);
+        if (!kdpBufArray[i]) {
+            IOLog("[AppleIGC]: cannot allocate kdp pool(%d)\n", i);
+            while (i > 0) {
+                freePacket(kdpBufArray[i - 1]);
+                i--;
+            }
+            return;
+        }
+    }
+
+    setProperty("location", "1");
+    hasDebugger = attachDebuggerClient(&debugger);
+    pr_debug("[AppleIGC]: attachDebuggerClient(%p) - %d\n", debugger, hasDebugger);
+}
+
+bool AppleIGC::isKdpPacket(UInt8 *data, UInt32 len)
+{
+    /* Validate ethernet + IPv4 + UDP and that the UDP destination port is KDP's,
+     * using the STANDARD netinet structs. We deliberately do NOT include
+     * <kdp/kdp_support.h>: its ip_v/ip_hl/ip_tos/ip_len macros (kdp_ip overlay)
+     * would clobber struct ip, which AppleIGC's own TX-checksum path uses. */
+    const UInt32 ehLen = (UInt32)sizeof(struct ether_header);
+    if (len < ehLen + (UInt32)sizeof(struct ip) + 8 /* min UDP hdr */)
+        return false;
+
+    struct ether_header *eh = (struct ether_header *)data;
+    if (ntohs(eh->ether_type) != ETHERTYPE_IP)
+        return false;
+
+    struct ip *iph = (struct ip *)(data + ehLen);
+    if (iph->ip_p != IPPROTO_UDP)
+        return false;
+
+    UInt32 ihl = (UInt32)(iph->ip_hl) << 2;
+    if (ihl < (UInt32)sizeof(struct ip))
+        return false;
+
+    UInt8 *udp = (UInt8 *)iph + ihl;
+    if (udp + 8 > data + len)
+        return false;
+
+    UInt16 dport = ntohs(*(UInt16 *)(udp + 2));   /* UDP destination port */
+    if (dport != KDP_REMOTE_PORT)
+        return false;
+
+    return true;
+}
+
+void AppleIGC::receivePacket(void *pkt, UInt32 *pktSizeOut, UInt32 timeout)
+{
+    struct igc_adapter *adapter = &priv_adapter;
+    struct igc_ring *rx_ring = adapter->rx_ring[0];
+    union igc_adv_rx_desc *rx_desc;
+    struct igc_rx_buffer *bi;
+    UInt32 pktSize;
+    bool isReceived = false;
+    UInt32 costTime = 0;
+    UInt16 cleaned = 0;
+
+    *pktSizeOut = 0;
+
+    if (!rx_ring)
+        return;
+
+    while (!isReceived && costTime < timeout) {
+        rx_desc = IGC_RX_DESC(rx_ring, rx_ring->next_to_clean);
+
+        while (!isReceived && igc_test_staterr(rx_desc, IGC_RXD_STAT_DD)) {
+            if (!(enabledForNetif && linkUp) ||
+                test_bit(__IGC_DOWN, &adapter->state)) {
+                pr_debug("[AppleIGC]: receivePacket interface down. Waiting...\n");
+                break;
+            }
+
+            dma_rmb();
+
+            bi = &rx_ring->rx_buffer_info[rx_ring->next_to_clean];
+            pktSize = le16_to_cpu(rx_desc->wb.upper.length);
+
+            if (pktSize > 0 && pktSize <= KDP_MAXPACKET && bi->page) {
+                UInt8 *va = (UInt8 *)bi->page->getBytesNoCopy() + bi->page_offset;
+                memcpy(pkt, va, pktSize);
+
+                if (isKdpPacket((UInt8 *)pkt, pktSize)) {
+                    *pktSizeOut = pktSize;
+                    isReceived = true;
+                }
+            } else {
+                pr_debug("[AppleIGC]: receivePacket drop out-of-range pktSize %u.\n", pktSize);
+            }
+
+            /* re-arm descriptor in place (page stays attached) */
+            rx_desc->read.pkt_addr = cpu_to_le64(bi->dma + bi->page_offset);
+            rx_desc->read.hdr_addr = 0;
+
+            {
+                u16 ntc = rx_ring->next_to_clean + 1;
+                rx_ring->next_to_clean = (ntc < rx_ring->count) ? ntc : 0;
+            }
+            cleaned++;
+            rx_desc = IGC_RX_DESC(rx_ring, rx_ring->next_to_clean);
+        }
+
+        if (!isReceived) {
+            IODelay(10000);
+            costTime += 10;
+        }
+    }
+
+    if (cleaned >= IGC_RX_BUFFER_WRITE) {
+        u16 tail_idx = (rx_ring->next_to_clean == 0)
+                         ? (rx_ring->count - 1)
+                         : (rx_ring->next_to_clean - 1);
+        wmb();
+        rx_ring->next_to_use = rx_ring->next_to_clean;
+        rx_ring->next_to_alloc = rx_ring->next_to_clean;
+        writel(tail_idx, rx_ring->tail);
+    }
+}
+
+void AppleIGC::sendPacket(void *pkt, UInt32 pktSize)
+{
+    struct igc_adapter *adapter = &priv_adapter;
+    struct IOPhysicalSegment vec[MAX_SKB_FRAGS];
+    struct igc_ring *tx_ring;
+    struct igc_tx_buffer *first;
+    mbuf_t m;
+    UInt32 frags;
+    UInt32 count;
+    UInt16 i;
+
+    if (!(enabledForNetif && linkUp) || test_bit(__IGC_DOWN, &adapter->state)) {
+        IOLog("[AppleIGC]: sendPacket interface down. Dropping packet.\n");
+        return;
+    }
+
+    if (pktSize > KDP_MAXPACKET) {
+        IOLog("[AppleIGC]: sendPacket pktSize too big.\n");
+        return;
+    }
+
+    tx_ring = igc_tx_queue_mapping(adapter, NULL);
+    if (!tx_ring)
+        return;
+
+    m = NULL;
+    for (i = 0; i < kNumKdpDesc; i++) {
+        if (kdpBufArray[i]) {
+            m = kdpBufArray[i];
+            if (OSCompareAndSwapPtr(m, NULL, &kdpBufArray[i]))
+                break;
+            m = NULL;
+        }
+    }
+    if (m == NULL) {
+        IOLog("[AppleIGC]: sendPacket empty kdpBufArray. Dropping packet.\n");
+        return;
+    }
+
+    memcpy(mbuf_data(m), pkt, pktSize);
+    mbuf_setlen(m, pktSize);
+    mbuf_pkthdr_setlen(m, pktSize);
+
+    for (i = 0; i < 100 && igc_desc_unused(tx_ring) < (MAX_SKB_FRAGS + 3); i++) {
+        IODelay(10000);
+    }
+    if (igc_desc_unused(tx_ring) < (MAX_SKB_FRAGS + 3)) {
+        pr_debug("[AppleIGC]: sendPacket no free tx desc. Dropping.\n");
+        freePacketEx(m, 0);
+        return;
+    }
+
+    frags = txMbufCursor->getPhysicalSegments(m, vec, MAX_SKB_FRAGS);
+    if (frags == 0) {
+        pr_debug("[AppleIGC]: sendPacket getPhysicalSegments failed.\n");
+        freePacketEx(m, 0);
+        return;
+    }
+
+    count = 0;
+    for (UInt32 k = 0; k < frags; k++)
+        count += (vec[k].length + (IGC_MAX_DATA_PER_TXD - 1)) / IGC_MAX_DATA_PER_TXD;
+    if (igc_desc_unused(tx_ring) < count + 3) {
+        pr_debug("[AppleIGC]: sendPacket not enough desc for frags.\n");
+        freePacketEx(m, 0);
+        return;
+    }
+
+    first = &tx_ring->tx_buffer_info[tx_ring->next_to_use];
+    first->skb = m;
+    first->bytecount = pktSize;
+    first->gso_segs = 1;
+    first->tx_flags = 0;
+
+    if (!igc_tx_map(tx_ring, first, 0, vec, frags)) {
+        pr_debug("[AppleIGC]: sendPacket igc_tx_map failed.\n");
+        first->skb = NULL;
+        freePacketEx(m, 0);
+        return;
+    }
 }
 
 #pragma clang diagnostic pop
